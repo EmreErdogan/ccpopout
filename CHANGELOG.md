@@ -5,6 +5,8 @@ What changed in each release of ccpopout. The same notes are on the
 
 ## Unreleased
 
+## v0.10.0 — 2026-12-10
+
 ### Side pane
 
 - Code blocks are highlighted, in Claude Code's colors: Monokai Extended under a dark theme, GitHub under a light one, the terminal's own colors under an ANSI theme. The theme is read from Claude Code's settings; for `auto` the pane asks the terminal for its background, and follows it when it changes.

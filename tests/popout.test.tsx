@@ -731,7 +731,7 @@ test('/popout side uses tmux where herdr is not running', async ($, on) => {
   await $.command.run(typed('popout', 'side'))
   const split = ran.find(argv => argv[1] === 'split-window') ?? []
   expect(split.slice(0, 9)).toEqual(['tmux', 'split-window', '-h', '-P', '-F', '#{pane_id}', '-c', "/work/it's here", '-t'])
-  expect(split.slice(-5)).toEqual(['--session', 'abc-123', '--cwd', "/work/it's here", '--clean'])
+  expect(split.slice(-6)).toEqual(['--session', 'abc-123', '--cwd', "/work/it's here", '--clean', '--claude-colors'])
   expect(split.some(arg => arg.endsWith('/tui/popout.mjs'))).toBe(true)
 })
 
@@ -742,6 +742,18 @@ const HERDR_WIDE = (argv: readonly string[]) => {
   if (argv[2] === 'get') return undefined
   return '{}'
 }
+
+test('the claudeColors setting off has the side pane draw replies in its own colors', { options: { claudeColors: false } }, async ($, on) => {
+  const { ran } = host(on, { TMUX: '/tmp/tmux-1000/default,1,0', TMUX_PANE: '%3' }, argv => {
+    if (argv[0] === 'node') return '/usr/bin/node\n'
+    if (argv[1] === 'display-message') return '180\n'
+    if (argv[1] === 'split-window') return '%7\n'
+    return ''
+  })
+  await $.command.run(typed('popout', 'side'))
+  const split = ran.find(argv => argv[1] === 'split-window') ?? []
+  expect(split.at(-1)).toBe('--own-colors')
+})
 
 test('/popout left splits a herdr pane to the right and swaps it over', async ($, on) => {
   const { ran } = host(on, { HERDR_ENV: '1', HERDR_PANE_ID: 'w1:p1' }, HERDR_WIDE)
@@ -898,7 +910,7 @@ const keysHost = ($: Parameters<TestBody>[0], on: Parameters<TestBody>[1], text?
   }
 }
 
-const OURS = { 'ctrl+x r': 'command:popout', 'ctrl+x t': 'command:popout-side', 'ctrl+x l': 'command:popout-left' }
+const OURS = { 'ctrl+x p': 'command:popout', 'ctrl+x t': 'command:popout-side', 'ctrl+x l': 'command:popout-left', 'ctrl+x r': 'command:popout-right' }
 
 test('/popout keys add adds the key bindings, once', async ($, on) => {
   const { keys, run, writes } = keysHost($, on)
@@ -921,10 +933,29 @@ test('/popout keys add leaves a key used for something else, and the rest of the
     $schema: 'x',
     bindings: [
       { context: 'Global', bindings: { 'ctrl+g': 'app:x' } },
-      { context: 'Chat', bindings: { 'ctrl+x r': 'command:review', 'ctrl+x t': 'command:popout-side', 'ctrl+x l': 'command:popout-left' } },
+      { context: 'Chat', bindings: { 'ctrl+x r': 'command:review', 'ctrl+x p': 'command:popout', 'ctrl+x t': 'command:popout-side', 'ctrl+x l': 'command:popout-left' } },
     ],
   })
   expect(text).toContain('Left alone, because you use this key for something else:\n  ctrl+x r')
+})
+
+test('/popout keys add moves ctrl+x r, bound by an earlier release to /popout, to /popout-right', async ($, on) => {
+  const old = { bindings: [{ context: 'Chat', bindings: { 'ctrl+x r': 'command:popout', 'ctrl+x t': 'command:popout-side', 'ctrl+x l': 'command:popout-left' } }] }
+  const { keys, run } = keysHost($, on, JSON.stringify(old))
+  const text = await run('keys add')
+  expect(keys().bindings[0].bindings).toEqual(OURS)
+  expect(text).toContain('Added to /home/u/.claude/keybindings.json:\n  ctrl+x p  →  /popout\n')
+  expect(text).toContain('from what an earlier ccpopout bound it to:\n  ctrl+x r  →  /popout-right')
+  expect(text).toContain('Already there:')
+})
+
+test('/popout keys remove takes out an earlier release\'s ctrl+x r too', async ($, on) => {
+  const old = { bindings: [{ context: 'Chat', bindings: { 'ctrl+x r': 'command:popout', 'ctrl+y': 'command:other' } }] }
+  const { keys, run } = keysHost($, on, JSON.stringify(old))
+  const text = await run('keys remove')
+  expect(text).toContain('ctrl+x r  →  /popout')
+  expect(text).not.toContain('/popout-right')
+  expect(keys()).toEqual({ bindings: [{ context: 'Chat', bindings: { 'ctrl+y': 'command:other' } }] })
 })
 
 test('/popout keys remove takes out only the keys bound to ccpopout', async ($, on) => {
@@ -953,7 +984,8 @@ test('/popout keys add leaves a keybindings.json that is not JSON alone', async 
 test('/popout keys alone names the keys and changes nothing', async ($, on) => {
   const { writes, run } = keysHost($, on)
   const text = await run('keys')
-  expect(text).toContain('ctrl+x r  →  /popout')
+  expect(text).toContain('ctrl+x p  →  /popout\n')
+  expect(text).toContain('ctrl+x r  →  /popout-right')
   expect(text).toContain('/popout keys add')
   expect(writes).toEqual([])
 })

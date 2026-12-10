@@ -43,11 +43,18 @@ type Side = 'right' | 'left'
 let settingSide: Side = 'right'
 /** Whether the panes open in the clean view where none was chosen yet: the plugin's `clean` setting. */
 let settingClean = true
+/** Whether the side pane draws Claude's words in Claude Code's colors: the plugin's `claudeColors` setting. */
+let settingClaudeColors = true
 /** The chords `/popout keys add` binds in the Chat context, each to the action it runs. */
 const KEYS: Readonly<Record<string, string>> = {
-  'ctrl+x r': 'command:popout',
+  'ctrl+x p': 'command:popout',
   'ctrl+x t': 'command:popout-side',
   'ctrl+x l': 'command:popout-left',
+  'ctrl+x r': 'command:popout-right',
+}
+/** Chords earlier releases bound to another of ccpopout's commands: still ccpopout's, moved by `keys add`, taken out by `keys remove`. */
+const OLD_KEYS: Readonly<Record<string, string>> = {
+  'ctrl+x r': 'command:popout',
 }
 /** How far down the window the row being read is, as a share of its rows: about where the eye rests. */
 const READ_SHARE = 0.35
@@ -559,7 +566,7 @@ async function configDir($: EngineInterface): Promise<string | undefined> {
 }
 
 /** A chord and the command it runs, as the messages of `/popout keys` and `keys add` name them. */
-const keyLine = (chord: string) => `  ${chord}  →  /${KEYS[chord]?.replace(/^command:/, '')}`
+const keyLine = (chord: string, action = KEYS[chord]) => `  ${chord}  →  /${action?.replace(/^command:/, '')}`
 
 /**
  * `/popout keys add`: puts ccpopout's chords (KEYS) into keybindings.json in the
@@ -598,25 +605,31 @@ async function keysCommand($: EngineInterface, isAdding: boolean): Promise<strin
     const removed: string[] = []
     for (const block of chat) {
       for (const [chord, action] of Object.entries(KEYS)) {
-        if (block.bindings?.[chord] !== action) continue
+        if (block.bindings?.[chord] !== action && (OLD_KEYS[chord] === undefined || block.bindings?.[chord] !== OLD_KEYS[chord])) continue
+        removed.push(keyLine(chord, String(block.bindings?.[chord])))
         delete block.bindings[chord]
-        removed.push(chord)
       }
     }
     if (removed.length === 0) return `There are no ccpopout keys in ${path}, so there was nothing to remove.`
     // A Chat block that held only ccpopout's keys goes with them.
     file.bindings = blocks.filter(block => !chat.includes(block) || Object.keys(block.bindings ?? {}).length > 0)
     await save()
-    return [`Removed ccpopout's keys from ${path}:`, ...removed.map(keyLine)].join('\n')
+    return [`Removed ccpopout's keys from ${path}:`, ...removed].join('\n')
   }
 
   const added: string[] = []
+  const moved: string[] = []
   const kept: string[] = []
   const taken: string[] = []
   for (const [chord, action] of Object.entries(KEYS)) {
-    const bound = chat.find(block => block.bindings !== undefined && chord in block.bindings)?.bindings?.[chord]
+    const holder = chat.find(block => block.bindings !== undefined && chord in block.bindings)
+    const bound = holder?.bindings?.[chord]
     if (bound === action) kept.push(chord)
-    else if (bound !== undefined) taken.push(chord)
+    else if (holder !== undefined && bound !== undefined && bound === OLD_KEYS[chord]) {
+      // An earlier release's key: ccpopout's own, so it takes its new command.
+      holder.bindings = { ...holder.bindings, [chord]: action }
+      moved.push(chord)
+    } else if (bound !== undefined) taken.push(chord)
     else {
       let block = chat[0]
       if (block === undefined) {
@@ -628,17 +641,23 @@ async function keysCommand($: EngineInterface, isAdding: boolean): Promise<strin
       added.push(chord)
     }
   }
-  if (added.length > 0) await save()
+  if (added.length > 0 || moved.length > 0) await save()
   const lines: string[] = []
-  if (added.length > 0) lines.push(`Added to ${path}:`, ...added.map(keyLine))
-  if (kept.length > 0) lines.push(added.length > 0 ? 'Already there:' : `ccpopout's keys are already in ${path}:`, ...kept.map(keyLine))
+  if (added.length > 0) lines.push(`Added to ${path}:`, ...added.map(chord => keyLine(chord)))
+  if (moved.length > 0) {
+    lines.push(
+      `Changed in ${path}, from what an earlier ccpopout bound ${moved.length === 1 ? 'it' : 'them'} to:`,
+      ...moved.map(chord => keyLine(chord)),
+    )
+  }
+  if (kept.length > 0) lines.push(added.length > 0 || moved.length > 0 ? 'Already there:' : `ccpopout's keys are already in ${path}:`, ...kept.map(chord => keyLine(chord)))
   if (taken.length > 0) {
     lines.push(
       `Left alone, because you use ${taken.length === 1 ? 'this key' : 'these keys'} for something else:`,
       ...taken.map(chord => `  ${chord}`),
     )
   }
-  if (added.length > 0) lines.push('Take them out again with /popout keys remove.')
+  if (added.length > 0 || moved.length > 0) lines.push('Take them out again with /popout keys remove.')
   return lines.join('\n')
 }
 
@@ -841,6 +860,7 @@ async function openSidePane($: EngineInterface, side: Side): Promise<string> {
   const program = [node, `${$.plugin.root}/${TUI}`, '--session', session, '--cwd', cwd]
   // The view it starts in where none was chosen yet; it reads the one last chosen itself.
   program.push(settingClean ? '--clean' : '--full')
+  program.push(settingClaudeColors ? '--claude-colors' : '--own-colors')
   // The pane may not have this session's environment: its transcript is found
   // under the config directory named here, not one the pane guesses.
   const config = await configDir($)
@@ -953,6 +973,7 @@ async function showSidePane($: EngineInterface, asked?: Side): Promise<void> {
 export const register: Register = (on, options) => {
   if (options.side === 'left' || options.side === 'right') settingSide = options.side
   if (typeof options.clean === 'boolean') settingClean = options.clean
+  settingClaudeColors = options.claudeColors !== false
 
   on('session.start', async ($, e, next) => {
     await $.command.register({
@@ -992,7 +1013,7 @@ export const register: Register = (on, options) => {
       return {
         text: [
           'ccpopout can give itself these keys:',
-          ...Object.keys(KEYS).map(keyLine),
+          ...Object.keys(KEYS).map(chord => keyLine(chord)),
           '/popout keys add puts them in your keybindings.json; /popout keys remove takes them out.',
         ].join('\n'),
       }

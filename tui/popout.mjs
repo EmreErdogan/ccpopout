@@ -4,7 +4,7 @@
 // session's transcript file.
 //
 //   node popout.mjs <transcript.jsonl>
-//   node popout.mjs --session <id> [--cwd <dir>] [--config <dir>] [--snapshot <messages.json>] [--live <messages.json>] [--clean|--full] [--tz <zone>]
+//   node popout.mjs --session <id> [--cwd <dir>] [--config <dir>] [--snapshot <messages.json>] [--live <messages.json>] [--clean|--full] [--claude-colors|--own-colors] [--tz <zone>]
 //
 // A session just resumed has its history in memory only, its file filled at
 // the next message: until then the view shows the snapshot its opener wrote.
@@ -25,6 +25,8 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const POLL_MS = 200
+/** How often the theme (and, for `auto`, the terminal's ground) is asked again. */
+const THEME_MS = 3000
 const MAX_TEXT = 200000
 /** Most rows one unfolded tool result shows; the rest is counted, not drawn. */
 const MAX_BODY_LINES = 2000
@@ -72,9 +74,277 @@ const S = {
   hoverBg: '48;5;240',
   addBg: '48;5;22',
   delBg: '48;5;52',
-  codeBg: '48;5;235',
 }
 const sgr = (...codes) => codes.filter(Boolean).join(';')
+
+// ───────────────────────────── syntax ─────────────────────────────
+
+const rgb = hex => `38;2;${hex.match(/../g).map(pair => parseInt(pair, 16)).join(';')}`
+
+/**
+ * The colors of code in a fenced block, as Claude Code draws it: Monokai
+ * Extended on a dark theme, GitHub on a light one, the terminal's own colors
+ * on an ANSI theme.
+ */
+const PALETTES = {
+  dark: {
+    plain: rgb('f8f8f2'),
+    comment: rgb('75715e'),
+    string: rgb('e6db74'),
+    number: rgb('be84ff'),
+    keyword: rgb('f92672'),
+    type: sgr(S.italic, rgb('66d9ef')),
+    fn: rgb('a6e22e'),
+    builtin: rgb('66d9ef'),
+    variable: rgb('fd971f'),
+    tag: rgb('f92672'),
+    attr: rgb('a6e22e'),
+    add: S.green,
+    del: S.red,
+    hunk: S.cyan,
+    bg: '48;5;235',
+  },
+  light: {
+    plain: rgb('323232'),
+    comment: rgb('969896'),
+    string: rgb('183691'),
+    number: rgb('0086b3'),
+    keyword: rgb('a71d5d'),
+    type: rgb('0086b3'),
+    fn: rgb('795da3'),
+    builtin: rgb('0086b3'),
+    variable: rgb('ed6a43'),
+    tag: rgb('63a35c'),
+    attr: rgb('795da3'),
+    add: rgb('55a532'),
+    del: rgb('bd2c00'),
+    hunk: rgb('795da3'),
+    bg: '48;2;246;248;250',
+  },
+  ansi: {
+    plain: '',
+    comment: S.gray,
+    string: S.green,
+    number: S.magenta,
+    keyword: S.red,
+    type: S.cyan,
+    fn: S.yellow,
+    builtin: S.cyan,
+    variable: S.yellow,
+    tag: S.red,
+    attr: S.yellow,
+    add: S.green,
+    del: S.red,
+    hunk: S.cyan,
+    bg: '',
+  },
+}
+
+/** The palette code is drawn in: the session's theme, and for `auto`, the terminal's ground. */
+const theme = { setting: 'dark', ground: undefined }
+function palette() {
+  const name = theme.setting === 'auto' ? (theme.ground ?? 'dark') : theme.setting
+  if (name.endsWith('-ansi')) return PALETTES.ansi
+  return name.startsWith('light') ? PALETTES.light : PALETTES.dark
+}
+
+/** Claude Code's theme, from the config directory's settings (or its older home, .claude.json). */
+function readTheme() {
+  const dir = configDir()
+  const files = [path.join(dir, 'settings.json'), process.env.CLAUDE_CONFIG_DIR ? path.join(dir, '.claude.json') : path.join(os.homedir(), '.claude.json')]
+  for (const file of files) {
+    try {
+      const value = JSON.parse(fs.readFileSync(file, 'utf8')).theme
+      if (typeof value === 'string' && value !== '') return value
+    } catch {}
+  }
+  return 'dark'
+}
+
+/**
+ * How Claude's words are drawn. `claude`: as Claude Code draws them (inline
+ * code in its theme's permission color, links bright blue, the first heading
+ * bold, italic and underlined, the others bold, a list's mark a dash). `ours`:
+ * ccpopout's own (inline code cyan, the first two headings magenta).
+ */
+const prose = { isClaude: false }
+
+/** Claude Code's color for inline code, by theme. */
+const INLINE_CODE = {
+  dark: rgb('b1b9f9'),
+  light: rgb('5769f7'),
+  'dark-daltonized': rgb('99ccff'),
+  'light-daltonized': rgb('3366ff'),
+  'dark-ansi': '94',
+  'light-ansi': S.blue,
+}
+
+/** The styles of the parts of a reply, in the colors asked for. */
+function proseStyles() {
+  if (!prose.isClaude) {
+    return { code: S.cyan, link: sgr(S.underline, S.blue), heading: depth => (depth <= 2 ? sgr(S.bold, S.magenta) : S.bold), quoteBar: S.gray, bullet: '•', mark: S.gray }
+  }
+  const name = theme.setting === 'auto' ? (theme.ground ?? 'dark') : theme.setting
+  return {
+    code: INLINE_CODE[name] ?? INLINE_CODE[name.startsWith('light') ? 'light' : 'dark'],
+    link: '94',
+    heading: depth => (depth === 1 ? sgr(S.bold, S.italic, S.underline) : S.bold),
+    quoteBar: S.dim,
+    bullet: '-',
+    mark: '',
+  }
+}
+
+const words = text => new Set(text.split(/\s+/).filter(Boolean))
+
+/** Languages by the way they comment and the words they keep. */
+const C_KEYWORDS = words(`
+  abstract as async await break case catch class const continue debugger default defer delete do else enum export
+  extends final finally for from func function go goto if impl implements import in instanceof interface let loop
+  match mod move mut namespace new of override package private protected pub public readonly return select static
+  struct super switch throw throws trait try type typeof unsafe use var void where while with yield fn chan map
+  range declare keyof satisfies get set is virtual using operator template typename sizeof extern inline`)
+const PY_KEYWORDS = words(`
+  and as assert async await break class continue def del elif else except finally for from global if import in is
+  lambda nonlocal not or pass raise return try while with yield match case`)
+const SH_KEYWORDS = words(`
+  if then else elif fi for while until do done case esac function in select return export local readonly declare
+  set unset shift source alias exit break continue eval exec trap`)
+const SH_BUILTINS = words(`
+  echo printf cd ls cat grep sed awk find xargs rm cp mv mkdir touch chmod chown git npm npx node pnpm yarn bun
+  python python3 pip curl wget make docker kubectl test read sudo tar head tail sort uniq wc tee env which`)
+const RB_KEYWORDS = words(`
+  alias and begin break case class def defined do else elsif end ensure false for if in module next nil not or redo
+  rescue retry return self super then true undef unless until when while yield require attr_reader attr_accessor`)
+const SQL_KEYWORDS = words(`
+  select from where and or not insert into values update set delete create table index view drop alter add column
+  primary key foreign references join left right inner outer on group by order having limit offset as distinct union
+  all case when then else end is null like in exists between begin commit rollback returning with default unique`)
+const LUA_KEYWORDS = words(`and break do else elseif end for function goto if in local not or repeat return then until while`)
+const CONSTANTS = words(`true false null undefined nil None True False NaN Infinity self this iota`)
+const BUILTINS = words(`
+  console window document process require module exports Math JSON Object Array String Number Boolean Promise Map Set
+  Error Symbol BigInt Date RegExp print len range str int float list dict tuple set bool open isinstance super fmt
+  println printf Vec Box Option Result Some Ok Err std`)
+
+const LANGUAGES = {}
+const define = (names, spec) => {
+  for (const name of names.split(' ')) LANGUAGES[name] = spec
+}
+define('js javascript jsx mjs cjs ts typescript tsx java c h cpp c++ cc hpp cs csharp go golang rust rs swift kotlin kt scala dart php groovy', {
+  line: '//',
+  block: ['/*', '*/'],
+  strings: '"\'`',
+  keywords: C_KEYWORDS,
+})
+define('py python python3', { line: '#', triple: true, strings: '"\'', keywords: PY_KEYWORDS, decorators: true })
+define('sh bash zsh shell console fish ksh', { line: '#', strings: '"\'', keywords: SH_KEYWORDS, builtins: SH_BUILTINS, vars: true })
+define('rb ruby', { line: '#', strings: '"\'', keywords: RB_KEYWORDS, symbols: true })
+define('yaml yml toml ini conf dockerfile makefile make r perl pl nix', { line: '#', strings: '"\'', keys: true, keywords: words('FROM RUN CMD COPY ADD ENV WORKDIR EXPOSE ENTRYPOINT ARG USER VOLUME LABEL') })
+define('json jsonc json5', { line: '//', block: ['/*', '*/'], strings: '"', keys: true, keywords: new Set() })
+define('sql psql mysql sqlite postgres postgresql', { line: '--', block: ['/*', '*/'], strings: '\'"', keywords: SQL_KEYWORDS, isCaseless: true })
+define('lua', { line: '--', strings: '"\'', keywords: LUA_KEYWORDS })
+define('hs haskell elm', { line: '--', block: ['{-', '-}'], strings: '"', keywords: words('case class data deriving do else if import in infix instance let module newtype of then type where') })
+define('css scss sass less', { block: ['/*', '*/'], line: '//', strings: '"\'', isCss: true, keywords: new Set() })
+define('html xml svg vue svelte xhtml', { isMarkup: true })
+
+const escapeRe = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
+/** A language's tokens as one pattern: each alternative a group, tried in order at each place. */
+function lexer(spec) {
+  const parts = []
+  const kinds = []
+  const add = (kind, source) => {
+    parts.push(`(${source})`)
+    kinds.push(kind)
+  }
+  if (spec.isMarkup) {
+    add('comment', '<!--[\\s\\S]*?(?:-->|$)')
+    add('tag', '</?[A-Za-z][\\w:.-]*|/?>')
+    add('string', '"[^"]*"|\'[^\']*\'')
+    add('attr', '\\b[A-Za-z_:][\\w:.-]*(?==)')
+    add('number', '&[#\\w]+;')
+  } else {
+    if (spec.block) add('comment', `${escapeRe(spec.block[0])}[\\s\\S]*?(?:${escapeRe(spec.block[1])}|$)`)
+    if (spec.line) add('comment', `${escapeRe(spec.line)}[^\\n]*`)
+    if (spec.triple) add('string', '"""[\\s\\S]*?(?:"""|$)|\'\'\'[\\s\\S]*?(?:\'\'\'|$)')
+    for (const quote of spec.strings ?? '') {
+      const q = escapeRe(quote)
+      add('string', quote === '`' ? '`(?:\\\\[\\s\\S]|[^\\\\`])*`?' : `${q}(?:\\\\.|[^\\\\${q}\\n])*${q}?`)
+    }
+    if (spec.vars) add('variable', '\\$\\{[^}\\n]*\\}?|\\$[\\w@#?*!$-]')
+    if (spec.decorators) add('fn', '@[\\w.]+')
+    if (spec.symbols) add('number', ':[A-Za-z_]\\w*[?!]?')
+    if (spec.isCss) {
+      add('number', '#[0-9a-fA-F]{3,8}\\b')
+      add('builtin', '[\\w-]+(?=\\s*:[^:])')
+      add('fn', '[.#][\\w-]+|@[\\w-]+')
+    }
+    add('number', '\\b(?:0[xX][0-9a-fA-F_]+|0[bB][01_]+|\\d[\\d_]*(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)[a-zA-Z]*\\b')
+    add('word', '[A-Za-z_][\\w$]*[!?]?')
+  }
+  return { pattern: new RegExp(parts.join('|'), 'g'), kinds }
+}
+
+const lexers = new Map()
+
+/** The lines of a fenced block, each as styled segments; a language not known, as plain text. */
+function highlight(lines, lang) {
+  const colors = palette()
+  if (lang === 'diff' || lang === 'patch') {
+    return lines.map(line => [{ t: line, s: line.startsWith('+') ? colors.add : line.startsWith('-') ? colors.del : line.startsWith('@@') ? colors.hunk : colors.plain }])
+  }
+  const spec = LANGUAGES[lang]
+  if (spec === undefined) return lines.map(line => [{ t: line, s: colors.plain }])
+  if (!lexers.has(lang)) lexers.set(lang, lexer(spec))
+  const { pattern, kinds } = lexers.get(lang)
+  const source = lines.join('\n')
+  const segs = []
+  const push = (t, kind) => {
+    if (t !== '') segs.push({ t, s: colors[kind] ?? colors.plain })
+  }
+  let last = 0
+  let previous = ''
+  pattern.lastIndex = 0
+  for (let match = pattern.exec(source); match !== null; match = pattern.exec(source)) {
+    if (match[0] === '') {
+      pattern.lastIndex++
+      continue
+    }
+    push(source.slice(last, match.index), 'plain')
+    last = match.index + match[0].length
+    let kind = kinds[match.slice(1).findIndex(group => group !== undefined)]
+    const text = match[0]
+    if (kind === 'word') {
+      const after = source.slice(last).match(/^\s*(.)/)?.[1]
+      const word = spec.isCaseless ? text.toLowerCase() : text
+      if (spec.keywords.has(word)) kind = 'keyword'
+      else if (CONSTANTS.has(text)) kind = 'number'
+      else if (/^(?:class|struct|interface|enum|trait|type|impl|extends|implements|new)$/.test(previous)) kind = 'type'
+      else if (/^(?:function|def|fn|func)$/.test(previous)) kind = 'fn'
+      else if (spec.builtins?.has(text) || BUILTINS.has(text)) kind = 'builtin'
+      else if (after === '(') kind = 'fn'
+      else if (/^[A-Z][a-z0-9]\w*$/.test(text) && !spec.isCaseless) kind = 'type'
+      else if (spec.keys && after === ':') kind = 'attr'
+      else kind = 'plain'
+      previous = text
+    } else if (kind === 'string' && spec.keys && /^\s*:/.test(source.slice(last))) {
+      kind = 'attr'
+    }
+    push(text, kind)
+  }
+  push(source.slice(last), 'plain')
+
+  // Back into lines: a segment that spans a line break (a block comment, a long string) is cut there.
+  const out = [[]]
+  for (const seg of segs) {
+    seg.t.split('\n').forEach((part, at) => {
+      if (at > 0) out.push([])
+      if (part !== '') out.at(-1).push({ t: part, s: seg.s })
+    })
+  }
+  return out
+}
 
 // ───────────────────────────── text width ─────────────────────────────
 
@@ -209,16 +479,17 @@ function wrapSegs(segs, width, { first = [], hang = [], isHard = false } = {}) {
 /** Inline markdown as styled segments over the `base` style. */
 function inline(text, base = '') {
   const segs = []
+  const styles = proseStyles()
   const pattern =
     /(`+)([^`]|[^`][\s\S]*?[^`])\1(?!`)|\*\*([^*\n]+?)\*\*|__([^_\n]+?)__|~~([^~\n]+?)~~|(?<![\w*])\*([^*\s][^*\n]*?)\*(?![\w*])|(?<![\w_])_([^_\s][^_\n]*?)_(?![\w_])|\[([^\]\n]+)\]\(([^)\s]+)\)/g
   let last = 0
   for (const match of text.matchAll(pattern)) {
     if (match.index > last) segs.push({ t: text.slice(last, match.index), s: base })
-    if (match[2] !== undefined) segs.push({ t: match[2], s: sgr(base, S.cyan) })
+    if (match[2] !== undefined) segs.push({ t: match[2], s: sgr(base, styles.code) })
     else if (match[3] !== undefined || match[4] !== undefined) segs.push(...inline(match[3] ?? match[4], sgr(base, S.bold)))
     else if (match[5] !== undefined) segs.push(...inline(match[5], sgr(base, S.strike)))
     else if (match[6] !== undefined || match[7] !== undefined) segs.push(...inline(match[6] ?? match[7], sgr(base, S.italic)))
-    else if (match[8] !== undefined) segs.push(...inline(match[8], sgr(base, S.underline, S.blue)))
+    else if (match[8] !== undefined) segs.push(...inline(match[8], sgr(base, styles.link)))
     last = match.index + match[0].length
   }
   if (last < text.length) segs.push({ t: text.slice(last), s: base })
@@ -355,14 +626,11 @@ function proseRows(markdown, width) {
       const body = []
       for (at++; at < source.length && !source[at].trimStart().startsWith(fence[2]); at++) body.push(source[at])
       if (lang !== '') rows.push({ segs: [{ t: `  ${lang}`, s: S.gray, skip: true }] })
-      for (const line of body) {
-        let style = ''
-        if (lang === 'diff' || lang === 'patch') {
-          style = line.startsWith('+') ? S.green : line.startsWith('-') ? S.red : line.startsWith('@@') ? S.cyan : ''
-        }
+      const bg = palette().bg
+      for (const segs of highlight(body, lang)) {
         const gutter = [{ t: '  ', s: '', skip: true }]
-        for (const out of wrapSegs([{ t: line, s: style }], width - 1, { first: gutter, hang: gutter, isHard: true })) {
-          rows.push({ ...out, bg: S.codeBg })
+        for (const out of wrapSegs(segs.length > 0 ? segs : [{ t: '', s: '' }], width - 1, { first: gutter, hang: gutter, isHard: true })) {
+          rows.push({ ...out, bg })
         }
       }
       continue
@@ -384,8 +652,7 @@ function proseRows(markdown, width) {
     const heading = /^(#{1,6})\s+(.*?)\s*#*$/.exec(raw)
     if (heading !== null) {
       blank()
-      const style = heading[1].length <= 2 ? sgr(S.bold, S.magenta) : S.bold
-      rows.push(...wrapSegs(inline(heading[2], style), width))
+      rows.push(...wrapSegs(inline(heading[2], proseStyles().heading(heading[1].length)), width))
       continue
     }
 
@@ -396,7 +663,7 @@ function proseRows(markdown, width) {
 
     const quote = /^\s*>\s?(.*)$/.exec(raw)
     if (quote !== null) {
-      const bar = [{ t: '▎ ', s: S.gray, skip: true }]
+      const bar = [{ t: '▎ ', s: proseStyles().quoteBar, skip: true }]
       rows.push(...wrapSegs(inline(quote[1], S.italic), width, { first: bar, hang: bar }))
       continue
     }
@@ -404,9 +671,10 @@ function proseRows(markdown, width) {
     const item = /^(\s*)([-*+•]|\d+[.)])\s+(\[[ xX]\]\s+)?(.*)$/.exec(raw)
     if (item !== null) {
       const indent = ' '.repeat(Math.min(textWidth(item[1]), width >> 2))
-      const mark = /\d/.test(item[2]) ? item[2] : '•'
+      const styles = proseStyles()
+      const mark = /\d/.test(item[2]) ? item[2] : styles.bullet
       const box = item[3] === undefined ? '' : /x/i.test(item[3]) ? '☑ ' : '☐ '
-      const first = [{ t: `${indent}${mark} ${box}`, s: S.gray }]
+      const first = [{ t: `${indent}${mark} ${box}`, s: styles.mark }]
       const hang = [{ t: ' '.repeat(textWidth(first[0].t)), s: '' }]
       rows.push(...wrapSegs(inline(item[4]), width, { first, hang }))
       continue
@@ -1076,6 +1344,7 @@ const HELP = [
     ['t', 'hide Claude\'s thinking (💭) between the calls, or show it again'],
   ]],
   ['Other', [
+    ['s', 'Claude Code\'s colors for Claude\'s words, or ccpopout\'s own'],
     ['m', 'mouse off or on (off: the terminal\'s own selection)'],
     ['ctrl+l', 'redraw'],
     ['?  h', 'this help'],
@@ -1639,6 +1908,13 @@ class View {
         return this.fold(false)
       case 'c':
         return this.copy()
+      case 's':
+        // Claude Code's colors or ccpopout's own, kept as the views are.
+        this.anchored(() => {
+          prose.isClaude = !prose.isClaude
+        })
+        this.onViews?.({ isClaudeColors: prose.isClaude, claudeColorsSetting: this.claudeColorsSetting })
+        return
       case 'z':
       case 't':
         return this.toggle(name, back)
@@ -2012,6 +2288,20 @@ function* parseInput(chunk) {
       at += mouse[0].length
       continue
     }
+    // The terminal's answer to the query of its ground (OSC 11): light or dark.
+    const ground = /^\x1b\]11;rgba?:([0-9a-fA-F]+)\/([0-9a-fA-F]+)\/([0-9a-fA-F]+)[^\x07\x1b]*(?:\x07|\x1b\\)/.exec(rest)
+    if (ground !== null) {
+      const [r, g, b] = ground.slice(1, 4).map(hex => parseInt(hex, 16) / (16 ** hex.length - 1))
+      yield { ground: 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.5 ? 'light' : 'dark' }
+      at += ground[0].length
+      continue
+    }
+    if (rest.startsWith(`${ESC}]`)) {
+      // Any other OSC answer is taken whole, so none of it reads as keys.
+      const osc = /^\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?/.exec(rest)
+      at += osc[0].length
+      continue
+    }
     if (rest[0] === ESC) {
       // Any control sequence is taken whole, known or not; a bare Esc is the key.
       const sequence = /^\x1b(\[[0-9;<=>?]*[ -/]*[@-~]|O[A-Za-z])/.exec(rest)
@@ -2050,6 +2340,8 @@ function parseArgs(argv) {
     else if (argv[at] === '--cwd') args.cwd = argv[++at]
     else if (argv[at] === '--config') args.config = argv[++at]
     else if (argv[at] === '--tz') args.tz = argv[++at]
+    else if (argv[at] === '--claude-colors') args.isClaudeColors = true
+    else if (argv[at] === '--own-colors') args.isClaudeColors = false
     else if (argv[at] === '--help' || argv[at] === '-h') args.isHelp = true
     else if (argv[at] === '--version') args.isVersion = true
     else args.file = argv[at]
@@ -2080,13 +2372,23 @@ function main() {
   // environment, not the session's, and may lack its CLAUDE_CONFIG_DIR.
   if (args.config !== undefined && args.config !== '') process.env.CLAUDE_CONFIG_DIR = args.config
 
+  theme.setting = readTheme()
+  // Claude Code's colors or ccpopout's own: the one last chosen with `s`, while
+  // the setting is still the one it was chosen under; else the setting's.
+  const colorsSetting = args.isClaudeColors !== false
+  const state = readState()
+  const isChosen = typeof state.isClaudeColors === 'boolean'
+  prose.isClaude = isChosen && state.claudeColorsSetting === colorsSetting ? state.isClaudeColors : colorsSetting
+  // A setting changed since is the newer choice: the one made with `s` goes.
+  if (isChosen && state.claudeColorsSetting !== colorsSetting) writeState({ isClaudeColors: undefined, claudeColorsSetting: undefined })
+
   const transcript = new Transcript(transcriptResolver(args), args.live)
   const view = new View(transcript, process.stdout)
   // The views last chosen; on a first run, the one asked for (clean when none was).
-  const state = readState()
   view.isClean = typeof state.isClean === 'boolean' ? state.isClean : args.isClean !== false
   view.isThinkingHidden = state.isThinkingHidden === true
   view.onViews = writeState
+  view.claudeColorsSetting = colorsSetting
   transcript.poll()
   if (args.snapshot !== undefined) {
     // Read once and removed: the conversation is not left lying in a file.
@@ -2111,7 +2413,21 @@ function main() {
     process.exit(code)
   }
 
+  // Code is drawn in the colors of Claude Code's theme; for `auto`, the
+  // terminal's ground says which. Both are asked again now and then: the
+  // theme can change while the pane is open, and the system's appearance too.
+  const askTheme = () => {
+    const setting = readTheme()
+    if (setting !== theme.setting) {
+      theme.setting = setting
+      view.rows = undefined
+      view.draw()
+    }
+    if (setting === 'auto') process.stdout.write(`${ESC}]11;?\x07`)
+  }
   process.stdout.write(`${ESC}[?1049h${ESC}[?25l${ESC}[2J${MOUSE_ON}`)
+  askTheme()
+  setInterval(askTheme, THEME_MS)
   process.stdin.setRawMode(true)
   process.stdin.resume()
   process.stdin.setEncoding('utf8')
@@ -2119,6 +2435,14 @@ function main() {
   process.stdin.on('data', chunk => {
     let isDirty = false
     for (const event of parseInput(chunk)) {
+      if (event.ground !== undefined) {
+        if (event.ground !== theme.ground) {
+          theme.ground = event.ground
+          view.rows = undefined
+          isDirty = true
+        }
+        continue
+      }
       if (event.mouse !== undefined && (event.mouse.button & 32) !== 0) {
         // A move: drawn only when it changes what the mouse is over, or selects.
         const isOver = view.point(event.mouse.x, event.mouse.y)

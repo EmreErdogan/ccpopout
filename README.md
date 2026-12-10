@@ -171,6 +171,33 @@ in until you choose one:
 The choice is kept in `ccpopout-state.json` in the Claude config directory;
 remove that file to go back to the setting.
 
+### Colors
+
+The side pane draws code blocks in the colors Claude Code gives them: Monokai
+Extended under a dark theme, GitHub under a light one, the terminal's own
+colors under an ANSI theme. It reads the theme from Claude Code's settings, and
+for `auto` asks the terminal for its background, so it follows the system's
+light and dark too.
+
+Claude's replies and thinking are drawn as Claude Code draws them as well:
+inline code in the theme's color for it, links bright blue, the first heading
+bold, italic and underlined. `s` in the side pane switches to ccpopout's own
+colors for them (inline code cyan, headings magenta) and back. The choice is
+kept, like the clean view's, in `ccpopout-state.json`: every side pane opens in
+it after, in every session.
+
+The `claudeColors` option, in `/config` or in settings.json, names the colors
+the pane opens in until you choose with `s`. Changing the option later wins
+over a choice made with `s` before it:
+
+```json
+{
+  "pluginConfigs": {
+    "ccpopout@ccpopout": { "options": { "claudeColors": false } }
+  }
+}
+```
+
 ### Key bindings
 
 If you open ccpopout often, give it a key. Run this once:
@@ -183,9 +210,10 @@ and you can open it from the prompt with:
 
 | Press | To |
 | --- | --- |
-| `ctrl+x r` | read the session here, in the in-app pane (`/popout`) |
+| `ctrl+x p` | read the session here, in the in-app pane (`/popout`) |
 | `ctrl+x t` | open the side pane (`/popout-side`) |
 | `ctrl+x l` | open the side pane on the left (`/popout-left`) |
+| `ctrl+x r` | open the side pane on the right (`/popout-right`) |
 
 `/popout keys add` writes them into your `keybindings.json` and tells you
 what it did. Your other key bindings stay as they are, and if you already use
@@ -196,6 +224,10 @@ With more than one Claude profile, it writes to the profile of the session
 you run it in: `keybindings.json` in `CLAUDE_CONFIG_DIR` where that is set,
 otherwise in `~/.claude`. Its message names the file. For another profile,
 run it again in a session of that one.
+
+Before 0.10, `ctrl+x r` opened the in-app pane. Run `/popout keys add`
+again and it moves that key to the right side pane and gives the in-app pane
+`ctrl+x p`.
 
 Changed your mind? `/popout keys remove` takes ccpopout's keys out again,
 and nothing else.
@@ -209,9 +241,10 @@ what is already there:
     {
       "context": "Chat",
       "bindings": {
-        "ctrl+x r": "command:popout",
+        "ctrl+x p": "command:popout",
         "ctrl+x t": "command:popout-side",
-        "ctrl+x l": "command:popout-left"
+        "ctrl+x l": "command:popout-left",
+        "ctrl+x r": "command:popout-right"
       }
     }
   ]
@@ -244,6 +277,7 @@ drawn in gray italics.
 | Open / fold Claude's replies and thinking | `r` / `R` | `r` (toggles) |
 | Clean view: hide the tool calls | `z` | `z` |
 | Hide / show Claude's thinking (`💭`) | `t` | |
+| Claude Code's colors for Claude's words, or ccpopout's own | `s` | |
 | Select text, copied when the button is let go | drag | |
 | Select a word, and copy it | double click | |
 | Mouse off / on, for the terminal's own selection | `m` | |
@@ -324,10 +358,13 @@ sequence, which your terminal and multiplexer must allow.
 - After `/clear` or anything else that gives the session a new id, close the
   side pane and open it again.
 - Conversations rewound to an earlier point show the abandoned branches too.
-- Colors assume a dark terminal theme.
+- Apart from code and Claude's words, the side pane's colors (the header, the
+  marks, the diffs) assume a dark terminal theme.
 - The header's hover effect needs a terminal and multiplexer that report mouse
   movement (xterm mouse mode 1003).
-- No syntax highlighting.
+- Syntax highlighting is the side pane's own, small and without dependencies:
+  it knows the common languages' comments, strings, numbers and keywords, and
+  draws a language it does not know as plain text.
 
 ## Development
 

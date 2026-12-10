@@ -5,6 +5,15 @@ What changed in each release of ccpopout. The same notes are on the
 
 ## Unreleased
 
+### Side pane
+
+- Code blocks are highlighted, in Claude Code's colors: Monokai Extended under a dark theme, GitHub under a light one, the terminal's own colors under an ANSI theme. The theme is read from Claude Code's settings; for `auto` the pane asks the terminal for its background, and follows it when it changes.
+- Claude's replies and thinking are drawn as Claude Code draws them: inline code in the theme's color for it (light purple on a dark theme), links bright blue, the first heading bold, italic and underlined, the others bold, a list's mark a dash. `s` switches to ccpopout's own colors and back, and the choice is kept for every side pane after. The new `claudeColors` option (on by default) names the colors the pane opens in; changing it wins over a choice made with `s` before.
+
+### Key bindings
+
+- `ctrl+x r` opens the side pane on the right (`/popout-right`), beside `ctrl+x l` on the left. The in-app pane (`/popout`) moves to `ctrl+x p`. If an earlier `/popout keys add` bound `ctrl+x r` to `/popout`, run `/popout keys add` again: it moves that key and adds `ctrl+x p`.
+
 ## v0.9.2 — 2026-11-28
 
 ### Both panes

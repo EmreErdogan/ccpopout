@@ -24,6 +24,12 @@
       "title": "Open in the clean view",
       "description": "Whether the panes open in the clean view (tool calls hidden) until a view is chosen with z. From then on they open in the view last chosen, in every session.",
       "default": true
+    },
+    "claudeColors": {
+      "type": "boolean",
+      "title": "Claude Code's colors in the side pane",
+      "description": "Whether the side pane draws Claude's replies and thinking as Claude Code does: inline code, links, headings, quotes and lists in Claude Code's styles and its theme's colors. Off, it uses ccpopout's own (inline code cyan, headings magenta). s in the side pane switches between them, and that choice is kept until this setting changes.",
+      "default": true
     }
   }
 }

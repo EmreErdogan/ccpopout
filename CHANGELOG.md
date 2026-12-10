@@ -5,6 +5,8 @@ What changed in each release of ccpopout. The same notes are on the
 
 ## Unreleased
 
+## v0.11.0 — 2026-12-10
+
 ### Both panes
 
 - Claude's answer shows as it streams in, not only once it is whole. As in Claude Code, it comes a line at a time: a paragraph or a list item shows once it ends.

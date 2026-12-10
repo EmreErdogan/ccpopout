@@ -989,3 +989,81 @@ test('/popout keys alone names the keys and changes nothing', async ($, on) => {
   expect(text).toContain('/popout keys add')
   expect(writes).toEqual([])
 })
+
+/** A model step beneath the hooks that streams `pieces` of one text block. */
+const streamed = (on: Parameters<TestBody>[1], pieces: string[]) =>
+  on('turn.step', async function* () {
+    for (const text of pieces) yield { kind: 'text' as const, index: 0, text }
+    yield { kind: 'stop' as const, stopReason: 'end_turn' as const, usage: null }
+    return { turnId: 't1', index: 0, answer: pieces.join(''), toolUses: [], stopReason: 'end_turn' as const, usage: null }
+  })
+
+const STEP = { turnId: 't1', index: 0, model: 'opus', messageCount: 6 }
+
+test('the pane shows Claude\'s answer as it streams, and once when the session holds it', async ($, on) => {
+  let messages = CONVERSATION
+  on('session.messages', () => ({ value: messages }))
+  on('ui.scroll', () => ({}))
+  on('ui.open', () => ({ value: { isPlaced: true } as never }))
+  on('ui.panes', () => ({ value: [{ id: 'popout' }] as never }))
+  on('clock.sleep', () => ({ value: undefined }))
+  let now = 1000
+  on('clock.now', () => ({ value: (now += 200) }))
+  streamed(on, ['Streaming the first line.\nAnd the sec', 'ond.'])
+
+  await $.command.run(typed('popout'))
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const stream = $.turn.step(STEP)
+  // A line shows once it ends, as Claude Code draws it.
+  await stream.next()
+  await stream.next()
+  expect(await ui.find({ text: /Streaming the first line\./ })).toBeDefined()
+  expect(await ui.find({ text: /And the sec/ })).toBeUndefined()
+  await stream.next()
+  expect(await ui.find({ text: /And the sec/ })).toBeUndefined()
+
+  // The response is whole: all of it shows, and once the session holds it, once.
+  await stream.next()
+  expect(await ui.find({ text: /And the second\./ })).toBeDefined()
+  messages = [...CONVERSATION, { role: 'assistant', text: 'Streaming the first line.\nAnd the second.', toolUses: [] }]
+  for await (const _ of stream);
+  const once = (await ui.findAll({ text: /Done editing\./ })).length
+  expect(await ui.findAll({ text: /And the second\./ })).toHaveLength(once)
+
+  // An older turn shows nothing of it.
+  await ui.press({ key: 'older' })
+  expect(await ui.find({ text: /Streaming/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('the side pane is handed Claude\'s answer as it streams, until the turn ends', async ($, on) => {
+  on('session.messages', () => ({ value: CONVERSATION }))
+  const files = new Map<string, string>()
+  on('fs.write', (_$, e) => {
+    files.set(e.path, e.text)
+    return { value: undefined }
+  })
+  on('fs.exists', (_$, e) => ({ value: files.has(e.path) }))
+  on('fs.remove', (_$, e) => {
+    files.delete(e.path)
+    return { value: undefined }
+  })
+  const { ran } = host(on, { HOME: '/home/u', HERDR_ENV: '1', HERDR_PANE_ID: 'w1:p1', HERDR_BIN_PATH: '/bin/herdr' }, argv => {
+    if (argv[0] === 'node') return '/usr/bin/node\n'
+    if (argv[2] === 'layout') return JSON.stringify({ result: { layout: { panes: [{ pane_id: 'w1:p1', rect: { width: 200 } }] } } })
+    if (argv[2] === 'split') return JSON.stringify({ result: { pane: { pane_id: 'w1:p2' } } })
+    return '{}'
+  })
+  on('ui.panes', () => ({ value: [] }))
+  streamed(on, ['Half ', 'way.'])
+  on('turn.complete', () => ({ text: 'Half way.' }))
+  const FILE = '/home/u/.claude/ccpopout-stream-abc-123.json'
+
+  await $.command.run(typed('popout', 'side'))
+  expect(ran.find(argv => argv[2] === 'run')?.[4]).toContain(`'--stream' '${FILE}'`)
+  for await (const _ of $.turn.step(STEP));
+  expect(JSON.parse(files.get(FILE) ?? '{}')).toEqual({ prompt: 'second question\nwith a second line', texts: ['Half way.'] })
+
+  await $.turn.complete({ turnId: 't1', reason: 'answer', answer: 'Half way.' } as never)
+  expect(files.has(FILE)).toBe(false)
+})

@@ -4,13 +4,15 @@
 // session's transcript file.
 //
 //   node popout.mjs <transcript.jsonl>
-//   node popout.mjs --session <id> [--cwd <dir>] [--config <dir>] [--snapshot <messages.json>] [--live <messages.json>] [--clean|--full] [--claude-colors|--own-colors] [--tz <zone>]
+//   node popout.mjs --session <id> [--cwd <dir>] [--config <dir>] [--snapshot <messages.json>] [--live <messages.json>] [--stream <texts.json>] [--clean|--full] [--claude-colors|--own-colors] [--tz <zone>]
 //
 // A session just resumed has its history in memory only, its file filled at
 // the next message: until then the view shows the snapshot its opener wrote.
 // While a dialog waits for the person (a question, a permission) the session
 // writes nothing to its file: the opener's live file holds what it has not
 // written yet, at the end of the newest turn.
+// The session writes Claude's answer to its file once it is whole: as it
+// streams, the opener's stream file holds the text so far.
 //
 // The clean view and the hidden thinking are kept between runs, in a file of
 // ccpopout's own in the Claude config directory; `--clean` and `--full` say
@@ -960,12 +962,15 @@ function blockText(content) {
 
 /** The conversation read off a transcript file, kept current by `poll`. */
 class Transcript {
-  constructor(resolve, liveFile) {
+  constructor(resolve, liveFile, streamFile) {
     this.resolve = resolve
     this.file = undefined
     this.liveFile = liveFile
     /** Entries the live file has and the transcript not yet, of its newest turn. */
     this.live = []
+    this.streamFile = streamFile
+    /** Claude's answer as it streams, the texts the transcript does not hold yet. */
+    this.streaming = []
     this.reset()
   }
 
@@ -1003,13 +1008,44 @@ class Transcript {
 
   /** The entries shown: those the file (or the snapshot) holds, then what the live file has that they lack. */
   get shown() {
-    return this.live.length === 0 ? this.entries : [...this.entries, ...this.live]
+    return this.live.length === 0 && this.streaming.length === 0 ? this.entries : [...this.entries, ...this.live, ...this.streaming]
   }
 
-  /** Reads what the file and the live file gained; true when the conversation shown changed. */
+  /** Reads what the file, the live file and the stream file gained; true when the conversation shown changed. */
   poll() {
     const isChanged = this.pollFile()
-    return this.pollLive(isChanged) || isChanged
+    const isLiveChanged = this.pollLive(isChanged) || isChanged
+    return this.pollStream(isLiveChanged) || isLiveChanged
+  }
+
+  /**
+   * Takes up the stream file: Claude's answer to the newest prompt as it
+   * streams in, written by the opener. Its texts that the turn shown lacks
+   * are shown after the rest; the opener removes the file when the turn ends.
+   */
+  pollStream(isChanged) {
+    if (this.streamFile === undefined) return false
+    let mtime
+    try {
+      mtime = fs.statSync(this.streamFile).mtimeMs
+    } catch {}
+    if (mtime !== this.streamMtime) {
+      this.streamMtime = mtime
+      this.streamData = undefined
+      try {
+        if (mtime !== undefined) this.streamData = JSON.parse(fs.readFileSync(this.streamFile, 'utf8'))
+      } catch {}
+    } else if (!isChanged) return false
+    const was = this.streaming
+    const data = this.streamData
+    const texts = Array.isArray(data?.texts) ? data.texts.filter(text => typeof text === 'string' && text.trim() !== '') : []
+    if (texts.length === 0 || !this.isNewestPrompt({ kind: 'prompt', text: data.prompt })) this.streaming = []
+    else {
+      const turn = [...this.entries.slice(this.prompts.at(-1) + 1), ...this.live]
+      const held = turn.flatMap(entry => (entry.kind === 'text' ? [entry.text.trim()] : [])).join('\n')
+      this.streaming = texts.filter(text => !held.includes(text.trim())).map(text => ({ kind: 'text', text }))
+    }
+    return was.length > 0 || this.streaming.length > 0
   }
 
   /**
@@ -2335,6 +2371,7 @@ function parseArgs(argv) {
     if (argv[at] === '--session') args.session = argv[++at]
     else if (argv[at] === '--snapshot') args.snapshot = argv[++at]
     else if (argv[at] === '--live') args.live = argv[++at]
+    else if (argv[at] === '--stream') args.stream = argv[++at]
     else if (argv[at] === '--clean') args.isClean = true
     else if (argv[at] === '--full') args.isClean = false
     else if (argv[at] === '--cwd') args.cwd = argv[++at]
@@ -2359,7 +2396,7 @@ function main() {
   }
   if (args.isHelp || (args.file === undefined && args.session === undefined)) {
     process.stderr.write(
-      'usage: popout.mjs <transcript.jsonl> | --session <id> [--cwd <dir>] [--snapshot <messages.json>] [--live <messages.json>] [--clean|--full]\n',
+      'usage: popout.mjs <transcript.jsonl> | --session <id> [--cwd <dir>] [--snapshot <messages.json>] [--live <messages.json>] [--stream <texts.json>] [--clean|--full]\n',
     )
     process.exit(args.isHelp ? 0 : 2)
   }
@@ -2382,7 +2419,7 @@ function main() {
   // A setting changed since is the newer choice: the one made with `s` goes.
   if (isChosen && state.claudeColorsSetting !== colorsSetting) writeState({ isClaudeColors: undefined, claudeColorsSetting: undefined })
 
-  const transcript = new Transcript(transcriptResolver(args), args.live)
+  const transcript = new Transcript(transcriptResolver(args), args.live, args.stream)
   const view = new View(transcript, process.stdout)
   // The views last chosen; on a first run, the one asked for (clean when none was).
   view.isClean = typeof state.isClean === 'boolean' ? state.isClean : args.isClean !== false

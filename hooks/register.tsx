@@ -455,6 +455,78 @@ async function scrollRow($: EngineInterface, step: number): Promise<void> {
   await scrollWindow($, step)
 }
 
+/** At most how often Claude's answer is drawn again as it streams, in ms. */
+const STREAM_MS = 100
+
+/**
+ * Claude's answer as it streams in, before the session holds it: each text
+ * block's text so far, by its index in the response, of the main loop's
+ * newest step. `shown` is what the panes draw of it: as Claude Code draws a
+ * streaming answer, whole lines alone, a line coming once it ends. `start`
+ * is the place of the turn's prompt among the messages, `prompt` its text:
+ * the side pane finds the turn by it; `newest`, the index of the newest
+ * block begun, of any kind.
+ */
+let streaming: { start: number; prompt: string; texts: string[]; shown: string[]; newest: number; file?: string } | undefined
+/** When the stream was last drawn, by `$.clock.now()`. */
+let streamDrawn = 0
+
+/** The file the side pane reads Claude's answer from as it streams. */
+async function streamFile($: EngineInterface): Promise<string | undefined> {
+  const config = await configDir($)
+  return config === undefined ? undefined : `${config}/ccpopout-stream-${await $.session.id()}.json`
+}
+
+/**
+ * The texts of `streamed` that `recorded` (the turn's replies the session
+ * holds) lacks: those still only streaming.
+ */
+function unrecorded(streamed: readonly string[], recorded: readonly string[]): string[] {
+  const held = recorded.map(text => text.trim()).join('\n')
+  return streamed.filter(text => text.trim() !== '' && !held.includes(text.trim()))
+}
+
+/**
+ * The whole lines of a block's text streamed so far: all of it once the
+ * block is whole (`isWhole`), else up to its last line's end.
+ */
+function wholeLines(text: string, isWhole: boolean): string {
+  return isWhole ? text : text.slice(0, text.lastIndexOf('\n') + 1)
+}
+
+/**
+ * Draws in both panes the whole lines streamed so far, when there are new
+ * ones: at most every STREAM_MS. `isWhole` (the response is whole) draws it
+ * all, now.
+ */
+async function drawStream($: EngineInterface, isWhole: boolean): Promise<void> {
+  if (streaming === undefined) return
+  const { texts, newest } = streaming
+  // A block before the newest is whole: another began after it.
+  const shown = texts.map((text, index) => wholeLines(text, isWhole || index < newest))
+  if (shown.join('\0') === streaming.shown.join('\0')) return
+  const now = await $.clock.now()
+  if (!isWhole && now - streamDrawn < STREAM_MS) return
+  streamDrawn = now
+  streaming.shown = shown
+  await refresh($)
+  if (streaming.file === undefined || (await read($, sidePane)) === null) return
+  const whole = shown.filter(text => text !== undefined && text.trim() !== '')
+  try {
+    await $.fs.write(streaming.file, JSON.stringify({ prompt: streaming.prompt, texts: whole }))
+  } catch {}
+}
+
+/** Lets go of the streamed answer: the turn is over, and the session holds what it kept of it. */
+async function endStream($: EngineInterface): Promise<void> {
+  const file = streaming?.file
+  streaming = undefined
+  if (file === undefined) return
+  try {
+    if (await $.fs.exists(file)) await $.fs.remove(file)
+  } catch {}
+}
+
 /** Keeps the open pane current as the conversation grows. */
 async function refresh($: EngineInterface): Promise<void> {
   if ((await $.ui.panes()).some(pane => pane.id === PANE)) $.ui.invalidate('ui.render')
@@ -870,6 +942,9 @@ async function openSidePane($: EngineInterface, side: Side): Promise<string> {
   if (tz !== undefined && tz !== '') program.push('--tz', tz)
   const live = await liveFile($)
   if (live !== undefined) program.push('--live', live)
+  // Claude's answer as it streams, before the transcript holds it.
+  const stream = await streamFile($)
+  if (stream !== undefined) program.push('--stream', stream)
   // A session just resumed holds its history in memory, its file empty until
   // the next message: the program starts from this snapshot, and removes it.
   try {
@@ -1058,8 +1133,32 @@ export const register: Register = (on, options) => {
 
   on('turn.complete', async ($, e, next) => {
     const done = await next(e)
+    if (e.agentId === undefined) await endStream($)
     await refresh($)
     return done
+  })
+
+  // Claude's answer shows in the panes as it streams, not only once the
+  // session holds it: each text piece is kept, and both panes drawn anew
+  // as each line of it ends.
+  on('turn.step', async function* ($, e, next) {
+    const isShown = e.agentId === undefined && ((await read($, sidePane)) !== null || (await $.ui.panes()).some(pane => pane.id === PANE))
+    if (!isShown) return yield* next(e)
+    const messages = await $.session.messages()
+    const start = messages.findLastIndex(message => promptText(message) !== '')
+    if (start === -1) return yield* next(e)
+    const texts: string[] = []
+    streaming = { start, prompt: promptText(messages[start] as SessionMessage), texts, shown: [], newest: -1, file: await streamFile($) }
+    const stream = next(e)
+    for await (const chunk of stream) {
+      yield chunk
+      if (streaming?.texts !== texts || !('index' in chunk)) continue
+      streaming.newest = Math.max(streaming.newest, chunk.index)
+      if (chunk.kind === 'text') texts[chunk.index] = (texts[chunk.index] ?? '') + chunk.text
+      await drawStream($, false)
+    }
+    await drawStream($, true)
+    return await stream.result
   })
 
   // A call shows in the pane as it starts (one waiting on the person may wait long), and again when answered.
@@ -1137,7 +1236,13 @@ export const register: Register = (on, options) => {
       if (hidden.length > 0) lines.push(hiddenLine(hidden, inner))
       hidden = []
     }
-    for (const message of messages.slice(start + 1, end)) {
+    const turn = messages.slice(start + 1, end)
+    // Of the newest turn, what Claude is still writing: after what the session holds.
+    if (streaming?.start === start && end === messages.length) {
+      const recorded = turn.flatMap(message => (message.role === 'assistant' ? [message.text] : []))
+      for (const text of unrecorded(streaming.shown.filter(text => text !== undefined), recorded)) turn.push({ role: 'assistant', text, toolUses: [] })
+    }
+    for (const message of turn) {
       if (message.role !== 'assistant') continue
       if (message.text.trim() !== '') {
         flush()

@@ -355,6 +355,11 @@ sequence, which your terminal and multiplexer must allow.
   the Claude config directory (`ccpopout-live-<session>.json`), which the side
   pane deletes once the transcript has caught up, or when it closes. Times show
   on those items once the transcript has them.
+- Claude Code writes Claude's answer to the transcript once it is whole. While
+  it streams, the plugin hands the side pane its whole lines so far in a
+  temporary file in the Claude config directory
+  (`ccpopout-stream-<session>.json`), which it deletes when the turn ends. Only the answer's text streams; tool
+  calls and thinking show once the transcript has them.
 - After `/clear` or anything else that gives the session a new id, close the
   side pane and open it again.
 - Conversations rewound to an earlier point show the abandoned branches too.

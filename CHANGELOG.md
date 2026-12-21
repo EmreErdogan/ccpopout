@@ -5,6 +5,8 @@ What changed in each release of ccpopout. The same notes are on the
 
 ## Unreleased
 
+## v0.12.0 — 2026-12-21
+
 ### Side pane
 
 - The side pane closes when its session ends: on `/exit`, `/clear`, a resume or a signal, and when the plugin is turned off. It used to stay open on a session that would not write again. The temporary files handed to it for that session are deleted too.

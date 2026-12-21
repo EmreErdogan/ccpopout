@@ -1122,7 +1122,16 @@ class Transcript {
     try {
       size = fs.statSync(this.file).size
     } catch {
-      return false
+      // The session moved its transcript, as it does on entering or leaving
+      // a worktree: it is looked for again. The file is the same, moved, so
+      // what was read of it stands.
+      this.file = this.resolve()
+      if (this.file === undefined) return false
+      try {
+        size = fs.statSync(this.file).size
+      } catch {
+        return false
+      }
     }
     if (size === this.offset) return false
     if (size < this.offset) this.reset()

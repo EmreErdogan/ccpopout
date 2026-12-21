@@ -5,6 +5,10 @@ What changed in each release of ccpopout. The same notes are on the
 
 ## Unreleased
 
+### Side pane
+
+- The pane keeps following a session that enters or leaves a worktree. Claude Code moves the session's transcript to the worktree's project folder and back, and the pane went on reading the old one: what came after showed only once the pane was opened again.
+
 ## v0.11.0 — 2026-12-10
 
 ### Both panes

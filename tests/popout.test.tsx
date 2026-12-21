@@ -839,6 +839,40 @@ test('/popout side starts the popout program in a Herdr Desktop pane beside this
   expect(hc.isAlive()).toBe(false)
 })
 
+test('the side pane closes as the session ends, and the files handed to it go', async ($, on) => {
+  const hc = hcHost(200)
+  const files = new Map<string, string>()
+  on('fs.write', (_$, e) => {
+    files.set(e.path, e.text)
+    return { value: undefined }
+  })
+  on('fs.exists', (_$, e) => ({ value: files.has(e.path) }))
+  on('fs.remove', (_$, e) => {
+    files.delete(e.path)
+    return { value: undefined }
+  })
+  // The engine's own end step.
+  on('session.end', (_$, e) => ({ sessionId: e.sessionId }))
+  const { ran } = host(on, { HC_TERMINAL_ID: 't4', HC_BIN_PATH: '/bin/hc', CLAUDE_CONFIG_DIR: '/home/u/.claude1' }, hc.answer)
+
+  await $.command.run(typed('popout', 'side'))
+  expect(hc.isAlive()).toBe(true)
+  files.set('/home/u/.claude1/ccpopout-live-abc-123.json', '[]')
+  files.set('/home/u/.claude1/ccpopout-stream-abc-123.json', '{}')
+  files.set('/home/u/.claude1/ccpopout-live-other.json', '[]')
+
+  await $.session.end({ reason: 'prompt_input_exit', sessionId: 'abc-123', resume: { id: 'abc-123' } })
+  expect(ran.at(-1)).toEqual(['/bin/hc', 'kill', 't9'])
+  expect(hc.isAlive()).toBe(false)
+  // Another session's file stays.
+  expect([...files.keys()].filter(file => file.includes('ccpopout-live') || file.includes('ccpopout-stream'))).toEqual(['/home/u/.claude1/ccpopout-live-other.json'])
+
+  // Closed already: the next end kills nothing.
+  const kills = ran.filter(argv => argv[1] === 'kill').length
+  await $.session.end({ reason: 'clear', sessionId: 'abc-123', resume: { id: 'abc-123' } })
+  expect(ran.filter(argv => argv[1] === 'kill').length).toBe(kills)
+})
+
 test('/popout left in Herdr Desktop asks the ccpopout mod to move it left', async ($, on) => {
   const { ran, toasts } = host(on, { HC_TERMINAL_ID: 't4' }, hcHost(200, undefined, { 'ccpopout.placed': 'left' }).answer)
   await $.command.run(typed('popout', 'left'))

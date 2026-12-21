@@ -1110,6 +1110,23 @@ export const register: Register = (on, options) => {
     return {}
   })
 
+  // The side pane follows this session alone: as the session ends (an exit,
+  // a /clear, a resume, a signal, the plugin turned off) the pane closes,
+  // and the files handed to it go, rather than stay open on a session
+  // that will not write again.
+  on('session.end', async ($, e, next) => {
+    await closeSidePane($)
+    const config = await configDir($)
+    if (config !== undefined) {
+      for (const file of [`${config}/ccpopout-live-${e.sessionId}.json`, `${config}/ccpopout-stream-${e.sessionId}.json`]) {
+        try {
+          if (await $.fs.exists(file)) await $.fs.remove(file)
+        } catch {}
+      }
+    }
+    return next(e)
+  })
+
   // Escape (or the close mark) over the help returns to the turn; the next closes.
   on('ui.close', async ($, e, next) => {
     if (e.id !== PANE || e.origin.kind !== 'person' || !(await read($, isHelpShown))) return next(e)

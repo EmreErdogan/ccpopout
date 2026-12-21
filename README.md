@@ -73,7 +73,7 @@ The help (`h`) names the version a session runs, in its first row:
 | `/popout` | Opens the in-app pane on your newest message. |
 | `/popout side` | Opens the side pane in herdr, tmux or [Herdr Desktop](#herdr-desktop). Beside Claude Code when the terminal is at least 140 columns wide (on the right, unless [set](#side-pane-side) otherwise), otherwise zoomed over it. |
 | `/popout left`, `/popout right` | Opens the side pane on that side of Claude Code, whatever the setting. |
-| `/popout close` | Closes the side pane. |
+| `/popout close` | Closes the side pane. It also closes when the session ends. |
 | `/popout keys add` | Adds keys for ccpopout to your key bindings ([more](#key-bindings)). `/popout keys remove` takes them out; `/popout keys` shows which keys. |
 | `/popout-side`, `/popout-left`, `/popout-right` | The same as `/popout side`, `left` and `right`, as commands of their own so a key can be bound to them. |
 
@@ -360,8 +360,11 @@ sequence, which your terminal and multiplexer must allow.
   temporary file in the Claude config directory
   (`ccpopout-stream-<session>.json`), which it deletes when the turn ends. Only the answer's text streams; tool
   calls and thinking show once the transcript has them.
-- After `/clear` or anything else that gives the session a new id, close the
-  side pane and open it again.
+- The side pane closes when its session ends: on `/exit`, `/clear`, a resume
+  or a signal, and when the plugin is turned off. After `/clear` or anything
+  else that gives the session a new id, open it again for the new session.
+  If Claude Code is killed outright, the side pane stays open; close it with
+  `q`.
 - Conversations rewound to an earlier point show the abandoned branches too.
 - Apart from code and Claude's words, the side pane's colors (the header, the
   marks, the diffs) assume a dark terminal theme.
